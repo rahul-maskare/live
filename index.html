@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Live Stream</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<!-- Full-viewport stage: <video> for direct/P2P streams, <iframe> for YouTube -->
+<main id="stage">
+  <video id="player" playsinline autoplay muted></video>
+  <iframe id="yt" hidden allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
+  <div id="idle"><p>Waiting for the host to start the broadcast…</p></div>
+  <button id="unmute" hidden>Tap to unmute</button>
+</main>
+
+<!-- Status badges -->
+<div id="hud">
+  <span id="status" class="badge wait">Connecting…</span>
+  <span class="badge">👁 <span id="count">0</span> watching</span>
+</div>
+
+<button id="fsBtn" title="Fullscreen" aria-label="Toggle fullscreen">⛶</button>
+<button id="adminBtn">Admin Panel</button>
+
+<!-- PIN login -->
+<div id="pinModal" hidden>
+  <form id="pinForm">
+    <h2>Admin sign in</h2>
+    <input id="pin" type="password" inputmode="numeric" placeholder="PIN" autocomplete="off">
+    <p id="pinErr" hidden>Wrong PIN. Try again.</p>
+    <div><button type="submit">Sign in</button> <button type="button" id="pinCancel">Cancel</button></div>
+  </form>
+</div>
+
+<!-- Admin drawer -->
+<aside id="drawer" hidden>
+  <header>
+    <h2>Broadcast queue</h2>
+    <button id="closeDrawer" aria-label="Close">✕</button>
+  </header>
+  <label class="auto"><input type="checkbox" id="autoNext" checked> Auto-play next when a video ends</label>
+  <div id="slots"></div>
+  <button id="stopAll" class="danger">Stop broadcast</button>
+  <p class="hint">Keep this tab open while broadcasting. Local files, camera and screen are streamed live from this device.</p>
+  <input type="file" id="filePick" accept="video/*" hidden>
+</aside>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
