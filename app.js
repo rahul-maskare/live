@@ -30,7 +30,7 @@
 const CONFIG = {
   ROOM_ID: "my-cinema-room-8841",
   ADMIN_PIN: "1234",
-  MAX_BITRATE: 25_000_000, // 25 Mbps ceiling for the video sender
+  MAX_BITRATE: 25000000, // 25 Mbps ceiling for the video sender
   ICE_SERVERS: [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
@@ -65,7 +65,7 @@ function teardown() {
 }
 function showItem(item) {
   teardown();
-  $("unmute").hidden = true;
+  $("unmute").hidden = unlocked || isAdmin;
   if (!item || !item.type) { $("idle").hidden = false; return; }
   $("idle").hidden = true;
   if (item.type !== "url") return; // streams arrive through WebRTC (viewer) or locally (admin)
@@ -73,26 +73,47 @@ function showItem(item) {
   if (id) {
     // Privacy-friendly, minimal embed. Viewers start muted so autoplay is allowed.
     yt.hidden = false; player.hidden = true;
-    yt.src = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&modestbranding=1&enablejsapi=1${isAdmin ? "" : "&mute=1"}`;
+    yt.src = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&modestbranding=1&enablejsapi=1${isAdmin || unlocked ? "" : "&mute=1"}`;
     yt.onload = () => yt.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1 }), "*");
   } else {
-    player.muted = !isAdmin;
+    player.muted = false; // try sound first; tryPlay() falls back to muted if the browser refuses
     if (/\.m3u8(\?|$)/i.test(item.url) && window.Hls && Hls.isSupported()) { hls = new Hls(); hls.loadSource(item.url); hls.attachMedia(player); }
     else player.src = item.url; // .mp4, or HLS natively on Safari
-    player.play().catch(() => {});
+    tryPlay();
   }
-  if (!isAdmin) $("unmute").hidden = false;
 }
 function showStream(s) { // viewer: attach incoming WebRTC stream
   teardown(); $("idle").hidden = true;
-  player.muted = true; player.srcObject = s; player.play().catch(() => {});
-  $("unmute").hidden = false;
+  player.muted = false; player.srcObject = s; tryPlay();
+  $("unmute").hidden = unlocked;
 }
-$("unmute").onclick = () => {
-  player.muted = false;
+/* Play with sound if allowed, otherwise fall back to muted autoplay */
+function tryPlay() {
+  player.play().catch(() => { if (!player.muted) { player.muted = true; player.play().catch(() => {}); } });
+}
+/* ---------- auto unmute + fullscreen ----------
+ * Browsers only allow sound and fullscreen after a user gesture, so the FIRST
+ * tap / click / key press (e.g. OK on a TV remote) unlocks both at once. */
+let unlocked = false;
+const GESTURES = ["pointerdown", "click", "keydown", "touchstart"];
+function goFullscreen() {
+  const d = document.documentElement, f = d.requestFullscreen || d.webkitRequestFullscreen || d.msRequestFullscreen;
+  if (!f || document.fullscreenElement || document.webkitFullscreenElement) return;
+  try { const r = f.call(d); if (r && r.catch) r.catch(() => {}); } catch (_) {}
+}
+function unlock(e) {
+  // Admin controls and the fullscreen button keep their own behaviour
+  if (e && e.target && e.target.closest && e.target.closest("#adminBtn,#pinModal,#drawer,#fsBtn")) return;
+  if (unlocked) return;
+  unlocked = true;
+  if (!isAdmin) player.muted = false;
   yt.contentWindow && yt.contentWindow.postMessage(JSON.stringify({ event: "command", func: "unMute", args: [] }), "*");
   $("unmute").hidden = true;
-};
+  goFullscreen();
+  GESTURES.forEach((t) => document.removeEventListener(t, unlock, true));
+}
+GESTURES.forEach((t) => document.addEventListener(t, unlock, true));
+$("unmute").onclick = () => unlock();
 player.onended = () => { if (isAdmin && autoNext) playNext(); };
 // YouTube end detection (admin only) via the iframe's postMessage events
 window.addEventListener("message", (e) => {
@@ -103,6 +124,11 @@ $("fsBtn").onclick = () => document.fullscreenElement ? document.exitFullscreen(
 
 /* ---------- VIEWER ---------- */
 function startViewer() {
+  if (!window.RTCPeerConnection || !window.Peer) { // old TV browsers / blocked CDN
+    setStatus("Unsupported browser", "wait"); $("idle").hidden = false;
+    $("idle").firstElementChild.textContent = "This browser has no WebRTC or could not load PeerJS. Update Android System WebView / Chrome, or open the link in Chrome, Puffin or TV Bro.";
+    return;
+  }
   setStatus("Connecting…", "wait");
   peer = new Peer({ config: { iceServers: CONFIG.ICE_SERVERS } });
   peer.on("open", connectHost);
@@ -241,7 +267,7 @@ $("pinForm").onsubmit = (e) => {
   e.preventDefault();
   if ($("pin").value !== CONFIG.ADMIN_PIN) { $("pinErr").hidden = false; return; }
   $("pinModal").hidden = true; $("pin").value = ""; $("pinErr").hidden = true;
-  isAdmin = true;
+  isAdmin = true; $("unmute").hidden = true;
   if (peer) peer.destroy();           // leave viewer mode, become the host peer
   teardown(); $("idle").hidden = false; $("idle").firstElementChild.textContent = "Pick a slot and press ▶ to go live.";
   try { const s = JSON.parse(localStorage.getItem("p2p_slots")); if (s && s.length === 3) state.slots = s; } catch (_) {}

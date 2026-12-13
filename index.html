@@ -12,7 +12,7 @@
   <video id="player" playsinline autoplay muted></video>
   <iframe id="yt" hidden allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
   <div id="idle"><p>Waiting for the host to start the broadcast…</p></div>
-  <button id="unmute" hidden>Tap to unmute</button>
+  <button id="unmute">▶ Tap or press OK to watch with sound in fullscreen</button>
 </main>
 
 <!-- Status badges -->
@@ -47,6 +47,10 @@
   <input type="file" id="filePick" accept="video/*" hidden>
 </aside>
 
+<script>
+/* Shows script errors on screen (useful on TVs where there is no console) */
+window.onerror = function (m) { var i = document.getElementById("idle"); if (i) { i.hidden = false; i.firstElementChild.textContent = "Error: " + m; } };
+</script>
 <script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
 <script src="app.js"></script>
