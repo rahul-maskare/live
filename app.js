@@ -1,44 +1,26 @@
 /* =====================================================================
  * Serverless P2P Live Stream (PeerJS / WebRTC)
  *
- * HOW SYNC WORKS (no paid backend):
- *  - The admin's browser registers on the free PeerJS cloud signaling
- *    server with a FIXED id:  ROOM_ID + "-host".
- *  - Every viewer connects to that id with a PeerJS DataConnection and
- *    receives the queue/current-slot state live (this is the state sync).
- *  - For local file / camera / screen sources, the admin calls each viewer
- *    with a MediaStream (direct WebRTC, nothing is uploaded anywhere).
+ *  - Admin registers on the free PeerJS cloud with the fixed id ROOM_ID + "-host".
+ *  - Viewers connect to it with a DataConnection and get the queue state live.
+ *  - File / camera / screen sources are sent as direct WebRTC MediaStreams.
  *
- * SETUP ACROSS DIFFERENT NETWORKS:
- *  1. Change ROOM_ID below to something unique (e.g. "myband-live-7731").
- *     Viewers and admin must use the SAME value, so deploy the same files.
- *  2. Change ADMIN_PIN. NOTE: a PIN in client-side JS is only a light
- *     gate, not real security.
- *  3. Free TURN (below) is a shared demo server and may be slow or
- *     rate-limited. For reliability on mobile/corporate networks, create a
- *     free account at metered.ca (or similar) and paste your own TURN creds.
- *
- * OPTIONAL FIREBASE: if you want viewers to see the queue even while the
- *  admin is offline, mirror `pub()` to a Realtime Database path, e.g.
- *  firebase.database().ref("rooms/"+ROOM_ID).set(pub()), and read it with
- *  .on("value") in the viewer. Paste your firebaseConfig where marked
- *  below. Streams of local files/camera still need the admin online.
- *
- * ADMIN URL: open  index.html#admin  (works on every static host).
- *  "/admin" only works if your host rewrites that path to index.html.
+ * SETUP: 1) change ROOM_ID (same on every device)  2) change ADMIN_PIN
+ *  3) replace the shared demo TURN with your own free metered.ca credentials.
+ * ADMIN: open  index.html#admin  (or tap "Admin Panel").
+ * OPTIONAL FIREBASE: mirror pub() to firebase.database().ref("rooms/"+ROOM_ID)
+ *  so viewers can see the queue while the admin is offline.
  * ===================================================================== */
 const CONFIG = {
   ROOM_ID: "my-cinema-room-8841",
   ADMIN_PIN: "1234",
-  MAX_BITRATE: 25000000, // 25 Mbps ceiling for the video sender
+  MAX_BITRATE: 25000000,
   ICE_SERVERS: [
     { urls: "stun:stun.l.google.com:19302" },
     { urls: "stun:stun1.l.google.com:19302" },
-    // Free public TURN (demo credentials; replace with your own for production)
     { urls: "turn:openrelay.metered.ca:80", username: "openrelayproject", credential: "openrelayproject" },
     { urls: "turn:openrelay.metered.ca:443?transport=tcp", username: "openrelayproject", credential: "openrelayproject" },
   ],
-  // FIREBASE_CONFIG: { apiKey: "...", databaseURL: "https://YOUR-APP.firebaseio.com", ... },
 };
 
 const HOST_ID = CONFIG.ROOM_ID + "-host";
@@ -46,54 +28,68 @@ const $ = (id) => document.getElementById(id);
 const player = $("player"), yt = $("yt");
 
 let isAdmin = false, peer = null, hostConn = null, hls = null;
-let lastSeq = -1;                       // viewer: last playback "version" shown
-let state = { slots: [{}, {}, {}], current: -1, seq: 0, viewers: 0 };
-const localFiles = [null, null, null];  // File objects can't be serialized/synced
-const conns = new Map(), calls = new Map(); // host: viewerId -> connection / call
+let lastSeq = -1;
+let state = { slots: [{}, {}, {}], current: -1, seq: 0, viewers: 0, mirror: true };
+const localFiles = [null, null, null];
+const conns = new Map(), calls = new Map();
 let liveStream = null, autoNext = true, pickIdx = 0;
 
 /* ---------- helpers ---------- */
 const esc = (s = "") => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const ytId = (u) => (u.match(/(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:watch\?(?:.*&)?v=|embed\/|shorts\/|live\/))([\w-]{11})/) || [])[1] || null;
 function setStatus(t, cls) { const s = $("status"); s.textContent = t; s.className = "badge " + cls; }
+let toastTimer;
+function toast(msg) { const t = $("toast"); t.textContent = msg; t.hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => (t.hidden = true), 3500); }
+function loadHls(cb) { // HLS.js is fetched only when needed (faster first load)
+  if (window.Hls) return cb();
+  const s = document.createElement("script");
+  s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"; s.onload = s.onerror = cb; document.head.appendChild(s);
+}
+/* Mirror applies to camera sources only; viewers receive the flag from the host */
+function applyMirror(o) { const it = o.slots[o.current]; player.classList.toggle("mirror", !!(it && it.type === "camera" && o.mirror)); }
 
-/* ---------- player (shared by viewers and admin) ---------- */
+/* ---------- player ---------- */
 function teardown() {
   if (hls) { hls.destroy(); hls = null; }
   yt.src = "about:blank"; yt.hidden = true;
   player.hidden = false; player.pause(); player.removeAttribute("src"); player.srcObject = null; player.load();
+}
+function tryPlay() { // sound first, fall back to muted autoplay
+  player.play().catch(() => { if (!player.muted) { player.muted = true; player.play().catch(() => {}); } });
 }
 function showItem(item) {
   teardown();
   $("unmute").hidden = unlocked || isAdmin;
   if (!item || !item.type) { $("idle").hidden = false; return; }
   $("idle").hidden = true;
-  if (item.type !== "url") return; // streams arrive through WebRTC (viewer) or locally (admin)
+  if (item.type !== "url") return; // streams arrive via WebRTC (viewer) or locally (admin)
   const id = ytId(item.url);
   if (id) {
-    // Privacy-friendly, minimal embed. Viewers start muted so autoplay is allowed.
     yt.hidden = false; player.hidden = true;
     yt.src = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&modestbranding=1&enablejsapi=1${isAdmin || unlocked ? "" : "&mute=1"}`;
     yt.onload = () => yt.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1 }), "*");
   } else {
-    player.muted = false; // try sound first; tryPlay() falls back to muted if the browser refuses
-    if (/\.m3u8(\?|$)/i.test(item.url) && window.Hls && Hls.isSupported()) { hls = new Hls(); hls.loadSource(item.url); hls.attachMedia(player); }
-    else player.src = item.url; // .mp4, or HLS natively on Safari
-    tryPlay();
+    player.muted = false;
+    if (/\.m3u8(\?|$)/i.test(item.url)) loadHls(() => {
+      if (window.Hls && Hls.isSupported()) { hls = new Hls(); hls.loadSource(item.url); hls.attachMedia(player); } else player.src = item.url;
+      tryPlay();
+    });
+    else { player.src = item.url; tryPlay(); }
   }
 }
-function showStream(s) { // viewer: attach incoming WebRTC stream
+function showStream(s) {
   teardown(); $("idle").hidden = true;
   player.muted = false; player.srcObject = s; tryPlay();
   $("unmute").hidden = unlocked;
 }
-/* Play with sound if allowed, otherwise fall back to muted autoplay */
-function tryPlay() {
-  player.play().catch(() => { if (!player.muted) { player.muted = true; player.play().catch(() => {}); } });
-}
-/* ---------- auto unmute + fullscreen ----------
- * Browsers only allow sound and fullscreen after a user gesture, so the FIRST
- * tap / click / key press (e.g. OK on a TV remote) unlocks both at once. */
+player.onended = () => { if (isAdmin && autoNext) playNext(); };
+window.addEventListener("message", (e) => {
+  if (!isAdmin || !/youtube/.test(e.origin)) return;
+  try { const d = JSON.parse(e.data); if (d.event === "onStateChange" && d.info === 0 && autoNext) playNext(); } catch (_) {}
+});
+$("fsBtn").onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {});
+
+/* ---------- one-press sound + fullscreen (browsers require a gesture) ---------- */
 let unlocked = false;
 const GESTURES = ["pointerdown", "click", "keydown", "touchstart"];
 function goFullscreen() {
@@ -102,47 +98,41 @@ function goFullscreen() {
   try { const r = f.call(d); if (r && r.catch) r.catch(() => {}); } catch (_) {}
 }
 function unlock(e) {
-  // Admin controls and the fullscreen button keep their own behaviour
-  if (e && e.target && e.target.closest && e.target.closest("#adminBtn,#pinModal,#drawer,#fsBtn")) return;
+  if (e && e.target && e.target.closest && e.target.closest("#adminBtn,#pinModal,#drawer,#fsBtn,#installBtn,#flipFab")) return;
   if (unlocked) return;
   unlocked = true;
   if (!isAdmin) player.muted = false;
   yt.contentWindow && yt.contentWindow.postMessage(JSON.stringify({ event: "command", func: "unMute", args: [] }), "*");
-  $("unmute").hidden = true;
-  goFullscreen();
+  $("unmute").hidden = true; goFullscreen();
   GESTURES.forEach((t) => document.removeEventListener(t, unlock, true));
 }
 GESTURES.forEach((t) => document.addEventListener(t, unlock, true));
 $("unmute").onclick = () => unlock();
-player.onended = () => { if (isAdmin && autoNext) playNext(); };
-// YouTube end detection (admin only) via the iframe's postMessage events
-window.addEventListener("message", (e) => {
-  if (!isAdmin || !/youtube/.test(e.origin)) return;
-  try { const d = JSON.parse(e.data); if (d.event === "onStateChange" && d.info === 0 && autoNext) playNext(); } catch (_) {}
-});
-$("fsBtn").onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen().catch(() => {});
 
 /* ---------- VIEWER ---------- */
 function startViewer() {
-  if (!window.RTCPeerConnection || !window.Peer) { // old TV browsers / blocked CDN
+  if (!window.RTCPeerConnection || !window.Peer) {
     setStatus("Unsupported browser", "wait"); $("idle").hidden = false;
     $("idle").firstElementChild.textContent = "WebRTC: " + (window.RTCPeerConnection ? "yes" : "NO") + ", PeerJS: " + (window.Peer ? "yes" : "NO") + ". " +
-      (window.RTCPeerConnection ? "The PeerJS library could not load (network/blocked CDN?)." : "This browser has no WebRTC. Update Android System WebView / Chrome, or use Chrome, Puffin or TV Bro.") + " " + (navigator.userAgent.match(/Chrome\/[\d.]+/) || [""])[0];
+      (window.RTCPeerConnection ? "The PeerJS library could not load (network/blocked CDN?)." : "This browser has no WebRTC. Update Android System WebView / Chrome, or use Chrome, Puffin or TV Bro.");
     return;
   }
   setStatus("Connecting…", "wait");
   peer = new Peer({ config: { iceServers: CONFIG.ICE_SERVERS } });
   peer.on("open", connectHost);
-  peer.on("call", (call) => { // host pushes a MediaStream (file / camera / screen)
+  peer.on("call", (call) => {
     const seq = (call.metadata && call.metadata.seq) || 0;
     if (seq < lastSeq) return call.close();
     lastSeq = seq; call.answer();
-    call.on("stream", showStream);
+    call.on("stream", (s) => {
+      showStream(s);
+      try { call.peerConnection.getReceivers().forEach((r) => { if ("playoutDelayHint" in r) r.playoutDelayHint = 0.1; if ("jitterBufferTarget" in r) r.jitterBufferTarget = 50; }); } catch (_) {} // lower latency
+    });
   });
   peer.on("disconnected", () => { setStatus("Reconnecting…", "wait"); try { peer.reconnect(); } catch (_) {} });
   peer.on("error", (e) => {
-    if (e.type === "peer-unavailable") { setStatus("Waiting for Host", "wait"); setTimeout(connectHost, 3000); }
-    else setTimeout(connectHost, 5000);
+    if (e.type === "peer-unavailable") { setStatus("Waiting for Host", "wait"); setTimeout(connectHost, 1500); }
+    else setTimeout(connectHost, 3000);
   });
 }
 function connectHost() {
@@ -150,22 +140,23 @@ function connectHost() {
   hostConn = peer.connect(HOST_ID, { reliable: true });
   hostConn.on("open", () => setStatus("Live", "live"));
   hostConn.on("data", onHostMsg);
-  hostConn.on("close", () => { setStatus("Reconnecting…", "wait"); setTimeout(connectHost, 3000); });
+  hostConn.on("close", () => { setStatus("Reconnecting…", "wait"); setTimeout(connectHost, 1500); });
 }
 function onHostMsg(m) {
   $("count").textContent = m.viewers;
+  applyMirror(m);
   if (m.seq !== lastSeq) { lastSeq = m.seq; showItem(m.slots[m.current]); }
 }
 
 /* ---------- ADMIN / HOST ---------- */
-const pub = () => ({ slots: state.slots, current: state.current, seq: state.seq, viewers: conns.size });
+const pub = () => ({ slots: state.slots, current: state.current, seq: state.seq, viewers: conns.size, mirror: state.mirror });
 function broadcast() { $("count").textContent = conns.size; conns.forEach((c) => c.open && c.send(pub())); }
 
 function startHost() {
   peer = new Peer(HOST_ID, { config: { iceServers: CONFIG.ICE_SERVERS } });
   peer.on("open", () => setStatus("Hosting", "live"));
   peer.on("error", (e) => {
-    if (e.type === "unavailable-id") { setStatus("Room already hosted", "wait"); alert("Another admin session is already hosting this room (or wait ~30s if you just refreshed)."); }
+    if (e.type === "unavailable-id") { setStatus("Room already hosted", "wait"); toast("Another admin session already hosts this room. Wait ~30s if you just refreshed."); }
     else console.error(e);
   });
   peer.on("connection", (conn) => {
@@ -178,8 +169,7 @@ function callViewer(id) {
   const call = peer.call(id, liveStream, { metadata: { seq: state.seq } });
   calls.set(id, call);
   call.on("close", () => calls.delete(id));
-  // Raise the bitrate cap and prefer resolution over framerate = best "original" quality
-  setTimeout(() => {
+  setTimeout(() => { // high bitrate cap, prefer resolution
     try {
       call.peerConnection.getSenders().forEach((s) => {
         if (!s.track || s.track.kind !== "video") return;
@@ -189,39 +179,58 @@ function callViewer(id) {
         s.setParameters(p).catch(() => {});
       });
     } catch (_) {}
-  }, 600);
+  }, 400);
 }
 function stopLive() {
   calls.forEach((c) => c.close()); calls.clear();
   if (liveStream) { liveStream.getTracks().forEach((t) => t.stop()); liveStream = null; }
 }
+const camConstraints = (f, exact) => ({ facingMode: exact ? { exact: f } : { ideal: f }, width: { ideal: 1920 }, height: { ideal: 1080 } });
+
 async function playSlot(i) {
   const it = state.slots[i]; if (!it || !it.type) return;
-  if (it.type === "file" && !localFiles[i]) return alert("Select the video file again: browsers can't keep local files after a reload.");
+  if (it.type === "file" && !localFiles[i]) return toast("Select the video file again: browsers can't keep local files after a reload.");
   stopLive(); teardown(); $("idle").hidden = true; $("unmute").hidden = true;
   try {
     if (it.type === "url") showItem(it);
     else if (it.type === "file") {
       player.muted = false; player.src = URL.createObjectURL(localFiles[i]); await player.play();
-      liveStream = (player.captureStream || player.mozCaptureStream).call(player); // original-quality capture, no re-encode until WebRTC
+      liveStream = (player.captureStream || player.mozCaptureStream).call(player);
     } else {
       liveStream = it.type === "camera"
-        ? await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 3840 }, height: { ideal: 2160 } }, audio: true })
+        ? await navigator.mediaDevices.getUserMedia({ video: camConstraints(it.facing || "user"), audio: true })
         : await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
       player.muted = true; player.srcObject = liveStream; player.play();
       liveStream.getVideoTracks()[0].onended = stopAll;
     }
-  } catch (e) { alert("Could not start this source: " + e.message); return; }
+  } catch (e) { toast("Could not start this source: " + e.message); return; }
   state.current = i; state.seq++;
-  broadcast();
+  applyMirror(state); broadcast();
   if (liveStream) conns.forEach((_, id) => callViewer(id));
   renderSlots();
+}
+/* Flip front/back camera while live: swap the video track inside existing calls (no reconnect) */
+async function flipCamera() {
+  const it = state.slots[state.current];
+  if (!liveStream || !it || it.type !== "camera") return;
+  const old = liveStream.getVideoTracks()[0], from = it.facing || "user", to = from === "user" ? "environment" : "user";
+  old.stop(); // most phones can't open two cameras at once
+  let nt;
+  try {
+    try { nt = (await navigator.mediaDevices.getUserMedia({ video: camConstraints(to, true) })).getVideoTracks()[0]; it.facing = to; }
+    catch (_) { toast("That camera isn't available"); nt = (await navigator.mediaDevices.getUserMedia({ video: camConstraints(from) })).getVideoTracks()[0]; }
+  } catch (e) { toast("Camera error: " + e.message); return stopAll(); }
+  nt.contentHint = "detail"; nt.onended = stopAll;
+  liveStream.removeTrack(old); liveStream.addTrack(nt);
+  calls.forEach((c) => { try { c.peerConnection.getSenders().forEach((s) => { if (s.track && s.track.kind === "video") s.replaceTrack(nt); }); } catch (_) {} });
+  player.srcObject = liveStream; player.play().catch(() => {});
+  broadcast(); renderSlots();
 }
 function playNext() {
   for (let i = state.current + 1; i < 3; i++) if (state.slots[i].type) return playSlot(i);
   stopAll();
 }
-function stopAll() { stopLive(); teardown(); $("idle").hidden = false; state.current = -1; state.seq++; broadcast(); renderSlots(); }
+function stopAll() { stopLive(); teardown(); $("idle").hidden = false; state.current = -1; state.seq++; applyMirror(state); broadcast(); renderSlots(); }
 
 /* ---------- queue editor ---------- */
 function save() { try { localStorage.setItem("p2p_slots", JSON.stringify(state.slots.map((s) => (s.type === "url" ? s : {})))); } catch (_) {} }
@@ -233,21 +242,38 @@ function move(i, d) {
   if (state.current === i) state.current = j; else if (state.current === j) state.current = i;
   save(); broadcast(); renderSlots();
 }
+function refreshCam() {
+  const it = state.slots[state.current], on = isAdmin && !!liveStream && !!it && it.type === "camera";
+  $("camTools").hidden = !on; $("flipFab").hidden = !on;
+}
 function renderSlots() {
-  const acts = [["url", "Set"], ["file", "📁"], ["camera", "📷"], ["screen", "🖥"], ["play", "▶"], ["up", "↑"], ["down", "↓"], ["clear", "✕"]];
-  $("slots").innerHTML = state.slots.map((s, i) => `
-    <div class="slot ${i === state.current ? "on" : ""}"><b>${i + 1}</b>
-      <div><input data-url="${i}" placeholder="YouTube / .mp4 / .m3u8 URL" value="${s.type === "url" ? esc(s.url) : ""}">
-      <small>${s.type ? esc(s.title || s.type) : "Empty slot"}</small>
-      <div class="btns">${acts.map(([a, l]) => `<button data-a="${a}" data-i="${i}" title="${a}">${l}</button>`).join("")}</div></div>
-    </div>`).join("");
+  $("slots").innerHTML = state.slots.map((s, i) => {
+    const t = s.type, sel = (k) => (t === k ? "sel" : "");
+    return `<div class="slot ${i === state.current ? "on" : ""}">
+      <div class="top"><b>${i + 1}</b><span class="title">${t ? esc(s.title || t) : "Empty slot"}</span>${i === state.current ? '<span class="chip">Live</span>' : ""}</div>
+      <div class="row"><input data-url="${i}" placeholder="Paste YouTube / .mp4 / .m3u8 link" value="${t === "url" ? esc(s.url) : ""}"><button data-a="url" data-i="${i}" class="${sel("url")}">Set</button></div>
+      <div class="row">
+        <button data-a="file" data-i="${i}" class="${sel("file")}">📁 File</button>
+        <button data-a="camera" data-i="${i}" class="${sel("camera")}">📷 Camera</button>
+        <button data-a="screen" data-i="${i}" class="${sel("screen")}">🖥 Screen</button></div>
+      ${t === "camera" ? `<div class="row"><button data-a="facing" data-i="${i}">🔄 ${s.facing === "environment" ? "Back" : "Front"} camera: tap to switch</button></div>` : ""}
+      <div class="row"><button class="go" data-a="play" data-i="${i}">▶ Go live</button>
+        <button data-a="up" data-i="${i}" aria-label="Move up">↑</button><button data-a="down" data-i="${i}" aria-label="Move down">↓</button><button data-a="clear" data-i="${i}" aria-label="Clear">✕</button></div>
+    </div>`;
+  }).join("");
+  refreshCam();
 }
 $("slots").onclick = (e) => {
   const b = e.target.closest("button"); if (!b) return;
   const i = +b.dataset.i, a = b.dataset.a;
   if (a === "url") { const u = document.querySelector(`[data-url="${i}"]`).value.trim(); if (u) setSlot(i, { type: "url", url: u, title: ytId(u) ? "YouTube video" : u.split("/").pop() }); }
   else if (a === "file") { pickIdx = i; $("filePick").click(); }
-  else if (a === "camera" || a === "screen") setSlot(i, { type: a, title: a === "camera" ? "Live camera" : "Screen share" });
+  else if (a === "camera") setSlot(i, { type: "camera", title: "Live camera", facing: "user" });
+  else if (a === "screen") setSlot(i, { type: "screen", title: "Screen share" });
+  else if (a === "facing") {
+    if (i === state.current && liveStream) flipCamera();
+    else { state.slots[i].facing = state.slots[i].facing === "environment" ? "user" : "environment"; broadcast(); renderSlots(); }
+  }
   else if (a === "play") playSlot(i);
   else if (a === "up" || a === "down") move(i, a === "up" ? -1 : 1);
   else if (a === "clear") setSlot(i, {});
@@ -257,6 +283,8 @@ $("filePick").onchange = (e) => {
   setSlot(pickIdx, { type: "file", title: f.name }); localFiles[pickIdx] = f; e.target.value = "";
 };
 $("autoNext").onchange = (e) => (autoNext = e.target.checked);
+$("mirrorCk").onchange = (e) => { state.mirror = e.target.checked; applyMirror(state); broadcast(); };
+$("flipBtn").onclick = flipCamera; $("flipFab").onclick = flipCamera;
 $("stopAll").onclick = stopAll;
 $("closeDrawer").onclick = () => ($("drawer").hidden = true);
 
@@ -269,20 +297,30 @@ $("pinForm").onsubmit = (e) => {
   if ($("pin").value !== CONFIG.ADMIN_PIN) { $("pinErr").hidden = false; return; }
   $("pinModal").hidden = true; $("pin").value = ""; $("pinErr").hidden = true;
   isAdmin = true; $("unmute").hidden = true;
-  if (peer) peer.destroy();           // leave viewer mode, become the host peer
-  teardown(); $("idle").hidden = false; $("idle").firstElementChild.textContent = "Pick a slot and press ▶ to go live.";
+  if (peer) peer.destroy();
+  teardown(); $("idle").hidden = false; $("idle").firstElementChild.textContent = "Pick a slot and press Go live.";
   try { const s = JSON.parse(localStorage.getItem("p2p_slots")); if (s && s.length === 3) state.slots = s; } catch (_) {}
   startHost(); renderSlots(); $("drawer").hidden = false;
 };
 if (location.hash === "#admin" || /\/admin\/?$/.test(location.pathname)) openLogin();
 window.addEventListener("hashchange", () => location.hash === "#admin" && openLogin());
 
-// Everyone starts as a viewer. If PeerJS 1.5 failed to load/run (old TV engines),
-// fall back to the older, more compatible PeerJS 1.3.2 build from cdnjs.
+/* ---------- install to home screen (PWA) + offline shell ---------- */
+let installEvt = null;
+const standalone = matchMedia("(display-mode: standalone)").matches || navigator.standalone;
+window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installEvt = e; if (!standalone) $("installBtn").hidden = false; });
+window.addEventListener("appinstalled", () => ($("installBtn").hidden = true));
+if (/iphone|ipad|ipod/i.test(navigator.userAgent) && !standalone) $("installBtn").hidden = false; // iOS has no install prompt
+$("installBtn").onclick = async () => {
+  if (installEvt) { installEvt.prompt(); await installEvt.userChoice; installEvt = null; $("installBtn").hidden = true; }
+  else toast("On iPhone: tap the Share button, then “Add to Home Screen”.");
+};
+if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) navigator.serviceWorker.register("sw.js").catch(() => {});
+
+/* ---------- start: everyone begins as a viewer ---------- */
 if (window.Peer) startViewer();
-else {
+else { // PeerJS 1.5 failed on this browser: fall back to the older 1.3.2 build
   const f = document.createElement("script");
   f.src = "https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.3.2/peerjs.min.js";
-  f.onload = f.onerror = startViewer;
-  document.head.appendChild(f);
+  f.onload = f.onerror = startViewer; document.head.appendChild(f);
 }

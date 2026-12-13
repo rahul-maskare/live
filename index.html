@@ -4,10 +4,19 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Live Stream</title>
+<!-- Installable app (Add to Home Screen) -->
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#07080c">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<!-- Speed: open connections early -->
+<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+<link rel="preconnect" href="https://0.peerjs.com" crossorigin>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<!-- Full-viewport stage: <video> for direct/P2P streams, <iframe> for YouTube -->
 <main id="stage">
   <video id="player" playsinline autoplay muted></video>
   <iframe id="yt" hidden allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
@@ -15,16 +24,17 @@
   <button id="unmute">▶ Tap or press OK to watch with sound in fullscreen</button>
 </main>
 
-<!-- Status badges -->
 <div id="hud">
   <span id="status" class="badge wait">Connecting…</span>
   <span class="badge">👁 <span id="count">0</span> watching</span>
 </div>
 
+<button id="installBtn" hidden>⬇ Install app</button>
 <button id="fsBtn" title="Fullscreen" aria-label="Toggle fullscreen">⛶</button>
 <button id="adminBtn">Admin Panel</button>
+<button id="flipFab" hidden>🔄 Flip camera</button>
+<div id="toast" hidden></div>
 
-<!-- PIN login -->
 <div id="pinModal" hidden>
   <form id="pinForm">
     <h2>Admin sign in</h2>
@@ -34,27 +44,27 @@
   </form>
 </div>
 
-<!-- Admin drawer -->
 <aside id="drawer" hidden>
-  <header>
-    <h2>Broadcast queue</h2>
-    <button id="closeDrawer" aria-label="Close">✕</button>
-  </header>
+  <header><h2>Broadcast studio</h2><button id="closeDrawer" aria-label="Close">✕</button></header>
+  <div class="card" id="camTools" hidden>
+    <b>Camera is live</b>
+    <div class="tools"><button id="flipBtn">🔄 Flip front / back</button></div>
+    <label><input type="checkbox" id="mirrorCk" checked> Mirror camera view (viewers too)</label>
+  </div>
   <label class="auto"><input type="checkbox" id="autoNext" checked> Auto-play next when a video ends</label>
   <div id="slots"></div>
   <button id="stopAll" class="danger">Stop broadcast</button>
-  <p class="hint">Keep this tab open while broadcasting. Local files, camera and screen are streamed live from this device.</p>
+  <p class="hint">Keep this tab open while broadcasting. Files, camera and screen stream straight from this device.</p>
   <input type="file" id="filePick" accept="video/*" hidden>
 </aside>
 
 <script>
-/* Old WebViews expose WebRTC with a vendor prefix */
+/* Old WebViews expose WebRTC with a vendor prefix; show script errors on screen (useful on TVs) */
 window.RTCPeerConnection = window.RTCPeerConnection || window.webkitRTCPeerConnection || window.mozRTCPeerConnection;
-/* Shows script errors on screen (useful on TVs where there is no console) */
 window.onerror = function (m) { var i = document.getElementById("idle"); if (i) { i.hidden = false; i.firstElementChild.textContent = "Error: " + m; } };
 </script>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js"></script>
-<script src="app.js"></script>
+<!-- defer = page paints first, scripts run in order afterwards. HLS.js is loaded only when an .m3u8 is played. -->
+<script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script defer src="app.js"></script>
 </body>
 </html>
