@@ -48,6 +48,8 @@
 </aside>
 
 <script>
+/* Old WebViews expose WebRTC with a vendor prefix */
+window.RTCPeerConnection = window.RTCPeerConnection || window.webkitRTCPeerConnection || window.mozRTCPeerConnection;
 /* Shows script errors on screen (useful on TVs where there is no console) */
 window.onerror = function (m) { var i = document.getElementById("idle"); if (i) { i.hidden = false; i.firstElementChild.textContent = "Error: " + m; } };
 </script>

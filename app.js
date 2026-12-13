@@ -126,7 +126,8 @@ $("fsBtn").onclick = () => document.fullscreenElement ? document.exitFullscreen(
 function startViewer() {
   if (!window.RTCPeerConnection || !window.Peer) { // old TV browsers / blocked CDN
     setStatus("Unsupported browser", "wait"); $("idle").hidden = false;
-    $("idle").firstElementChild.textContent = "This browser has no WebRTC or could not load PeerJS. Update Android System WebView / Chrome, or open the link in Chrome, Puffin or TV Bro.";
+    $("idle").firstElementChild.textContent = "WebRTC: " + (window.RTCPeerConnection ? "yes" : "NO") + ", PeerJS: " + (window.Peer ? "yes" : "NO") + ". " +
+      (window.RTCPeerConnection ? "The PeerJS library could not load (network/blocked CDN?)." : "This browser has no WebRTC. Update Android System WebView / Chrome, or use Chrome, Puffin or TV Bro.") + " " + (navigator.userAgent.match(/Chrome\/[\d.]+/) || [""])[0];
     return;
   }
   setStatus("Connecting…", "wait");
@@ -276,4 +277,12 @@ $("pinForm").onsubmit = (e) => {
 if (location.hash === "#admin" || /\/admin\/?$/.test(location.pathname)) openLogin();
 window.addEventListener("hashchange", () => location.hash === "#admin" && openLogin());
 
-startViewer(); // everyone starts as a viewer; no login needed
+// Everyone starts as a viewer. If PeerJS 1.5 failed to load/run (old TV engines),
+// fall back to the older, more compatible PeerJS 1.3.2 build from cdnjs.
+if (window.Peer) startViewer();
+else {
+  const f = document.createElement("script");
+  f.src = "https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.3.2/peerjs.min.js";
+  f.onload = f.onerror = startViewer;
+  document.head.appendChild(f);
+}
