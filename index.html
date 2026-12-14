@@ -3,13 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Live Stream</title>
+<title>Gurukul School Devtola Live</title>
 <!-- Installable app (Add to Home Screen) -->
 <link rel="manifest" href="manifest.webmanifest">
 <meta name="theme-color" content="#07080c">
 <link rel="icon" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Gurukul Live">
+<meta name="application-name" content="Gurukul School Devtola Live">
 <meta name="mobile-web-app-capable" content="yes">
 <!-- Speed: open connections early -->
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
@@ -18,25 +20,22 @@
 </head>
 <body>
 <main id="stage">
-  <video id="player" playsinline autoplay muted></video>
+  <video id="player" playsinline autoplay></video>
   <video id="fileVid" playsinline hidden></video>
   <iframe id="yt" hidden allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
-  <div id="idle"><p>Waiting for the host to start the broadcast…</p></div>
-  <button id="unmute">▶ Tap or press OK to watch with sound in fullscreen</button>
+  <div id="idle"><p>Waiting for the broadcast to start…</p><h1>Gurukul School Devtola Live</h1></div>
+  <div id="unmute" hidden>🔊 Tap anywhere for sound</div>
 </main>
 
 <div id="hud">
   <span id="status" class="badge wait">Connecting…</span>
   <span class="badge">👁 <span id="count">0</span> watching</span>
-  <button id="volBtn" title="Mute / unmute">🔊</button>
 </div>
 
-<button id="installBtn" hidden>⬇ Install app</button>
 <button id="fsBtn" title="Fullscreen" aria-label="Toggle fullscreen">⛶</button>
 <button id="adminBtn">Admin Panel</button>
 <button id="flipFab" hidden>🔄 Flip camera</button>
 <div id="toast" hidden></div>
-<pre id="logBox" hidden></pre>
 
 <div id="pinModal" hidden>
   <form id="pinForm">
@@ -50,11 +49,12 @@
 <!-- Admin popup (tabs): the stream keeps playing behind it -->
 <div id="drawer" class="modal" hidden>
   <section class="dlg" role="dialog" aria-label="Admin panel">
-    <header><h2>Admin panel</h2><button id="closeDrawer" aria-label="Close">✕</button></header>
+    <header><h2>Gurukul School Devtola Live · Admin</h2><button id="closeDrawer" aria-label="Close">✕</button></header>
     <nav class="tabs"><button data-tab="tabQueue" class="on">Queue</button><button data-tab="tabCtrl">Live controls</button><button data-tab="tabShare">Share</button></nav>
     <div id="tabQueue" class="tab">
       <label class="auto"><input type="checkbox" id="autoNext" checked> Auto-play next when a video ends</label>
       <div id="slots"></div>
+      <button id="addQueue">＋ Add new queue</button>
       <button id="stopAll" class="danger">Stop broadcast</button>
       <input type="file" id="filePick" accept="video/*" hidden>
     </div>
@@ -79,7 +79,9 @@
       <p class="hint">Send this link to viewers. They connect automatically, no login.</p>
       <div class="row"><input id="shareLink" readonly><button id="copyLink">Copy</button></div>
       <p class="hint">Viewers connected now: <b id="shareCount">0</b></p>
-      <p class="hint">Keep this tab open while broadcasting. Tap the status badge (top left) any time to see the connection log.</p>
+      <button id="installBtn" hidden>⬇ Install as app on this device</button>
+      <p class="hint">Keep this tab open while broadcasting. Only one host can be live: another device that signs in is joined as a viewer automatically.</p>
+      <p class="hint">Admin connection log:</p><pre id="adminLog"></pre>
     </div>
   </section>
 </div>
@@ -93,6 +95,7 @@ window.onerror = function (m) { var i = document.getElementById("idle"); if (i) 
 <script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <script defer src="config.js"></script>
 <script defer src="net.js"></script>
+<script defer src="links.js"></script>
 <script defer src="app.js"></script>
 <script defer src="admin.js"></script>
 </body>

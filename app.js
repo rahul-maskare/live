@@ -5,8 +5,8 @@ const player = $("player"), yt = $("yt");
 
 let isAdmin = false, peer = null, hls = null;
 let lastSeq = -1;
-let state = { slots: [{}, {}, {}], current: -1, seq: 0, viewers: 0, mirror: true };
-const localFiles = [null, null, null];
+let state = { slots: [{}], current: -1, seq: 0, viewers: 0, mirror: true };
+const localFiles = [null];
 const conns = new Map(), calls = new Map();
 let liveStream = null, rawStream = null, autoNext = true, pickIdx = 0, curType = null, vmuted = false, dragging = false, ytPaused = false;
 let actx, dest, sendGain, monGain, srcNode, meterAn, meterTimer = 0; // Web Audio graph (admin): source -> sendGain -> dest (to viewers)
@@ -28,6 +28,7 @@ function applyMirror(o) { const it = o.slots[o.current]; player.classList.toggle
 
 /* ---------- player ---------- */
 function teardown() {
+  player.onerror = null; document.body.classList.remove("watching");
   if (hls) { hls.destroy(); hls = null; }
   yt.src = "about:blank"; yt.hidden = true;
   player.hidden = false; player.pause(); player.removeAttribute("src"); player.srcObject = null; player.load();
@@ -41,25 +42,30 @@ function showItem(item) {
   $("unmute").hidden = unlocked || isAdmin;
   if (!item || !item.type) { $("idle").hidden = false; return; }
   $("idle").hidden = true;
-  if (item.type !== "url") return; // streams arrive via WebRTC (viewer) or locally (admin)
-  const id = ytId(item.url);
-  if (id) {
+  if (item.type !== "url") return; // camera/file/screen arrive through WebRTC
+  const L = parseLink(item.url);     // links.js: YouTube, Facebook, Vimeo, .mp4, .m3u8, any other link
+  if (!isAdmin) { document.body.classList.add("watching"); goFullscreen(); }
+  if (L.kind === "iframe") {
     yt.hidden = false; player.hidden = true;
-    yt.src = `https://www.youtube-nocookie.com/embed/${id}?autoplay=1&rel=0&modestbranding=1&enablejsapi=1${isAdmin || unlocked ? "" : "&mute=1"}`;
-    yt.onload = () => yt.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1 }), "*");
-  } else {
-    player.muted = false;
-    if (/\.m3u8(\?|$)/i.test(item.url)) loadHls(() => {
-      if (window.Hls && Hls.isSupported()) { hls = new Hls(); hls.loadSource(item.url); hls.attachMedia(player); } else player.src = item.url;
-      tryPlay();
-    });
-    else { player.src = item.url; tryPlay(); }
+    yt.src = L.yt ? L.src + (isAdmin || unlocked ? "" : "&mute=1") : L.src;
+    if (L.yt) yt.onload = () => yt.contentWindow.postMessage(JSON.stringify({ event: "listening", id: 1 }), "*");
+    return;
+  }
+  player.muted = false; // sound first; tryPlay() falls back to muted only if the browser refuses
+  if (L.kind === "hls") loadHls(() => {
+    if (window.Hls && Hls.isSupported()) { hls = new Hls(); hls.loadSource(L.src); hls.attachMedia(player); } else player.src = L.src;
+    tryPlay();
+  });
+  else {
+    if (L.kind === "auto") player.onerror = () => { player.onerror = null; player.pause(); player.hidden = true; yt.hidden = false; yt.src = L.src; }; // not a video file: try as a web page
+    player.src = L.src; tryPlay();
   }
 }
 function showStream(s) {
   teardown(); $("idle").hidden = true;
   player.muted = vmuted; player.srcObject = s; tryPlay();
   $("unmute").hidden = unlocked;
+  if (!isAdmin) { document.body.classList.add("watching"); goFullscreen(); }
 }
 player.onended = () => { if (isAdmin && autoNext) playNext(); };
 window.addEventListener("message", (e) => {
@@ -88,14 +94,24 @@ function unlock(e) {
 GESTURES.forEach((t) => document.addEventListener(t, unlock, true));
 $("unmute").onclick = () => unlock();
 
-/* ---------- connection log (tap the status badge to see it) ---------- */
+/* ---------- admin-only connection log (viewers keep no log: nothing slows playback) ---------- */
 const netLog = [];
-function nlog(m) { netLog.push(new Date().toLocaleTimeString() + " " + m); if (netLog.length > 40) netLog.shift(); const b = $("logBox"); if (b && !b.hidden) b.textContent = netLog.join("\n"); }
-$("status").onclick = () => { const b = $("logBox"); b.hidden = !b.hidden; b.textContent = netLog.join("\n"); };
-const peerOpts = () => Object.assign({ debug: 0, config: { iceServers: CONFIG.ICE_SERVERS, iceCandidatePoolSize: 4 } }, CONFIG.PEER_SERVER || {});
+function nlog(m) { netLog.push(new Date().toLocaleTimeString() + " " + m); if (netLog.length > 60) netLog.shift(); const b = $("adminLog"); if (b && b.offsetParent) b.textContent = netLog.join("\n"); }
+/* attempts 0-1 use all paths; later attempts alternate with "relay only" (TURN) so a bad direct path can never trap a viewer */
+function peerOpts(attempt) {
+  const relay = !!CONFIG.RELAY_FALLBACK && attempt >= 2 && Math.floor(attempt / 2) % 2 === 1;
+  return Object.assign({ debug: 0, config: { iceServers: CONFIG.ICE_SERVERS, iceCandidatePoolSize: 4, iceTransportPolicy: relay ? "relay" : "all" } }, CONFIG.PEER_SERVER || {});
+}
+/* optional: fresh TURN credentials from a provider API (CONFIG.TURN_API_URL) */
+function loadIce() {
+  if (!CONFIG.TURN_API_URL) return Promise.resolve();
+  const timeout = new Promise((r) => setTimeout(r, 4000));
+  const get = fetch(CONFIG.TURN_API_URL).then((r) => r.json()).then((a) => { if (Array.isArray(a) && a.length) CONFIG.ICE_SERVERS = a.concat(CONFIG.ICE_SERVERS); }).catch(() => {});
+  return Promise.race([get, timeout]);
+}
 
 /* ---------- VIEWER (uses ViewerNet from net.js) ---------- */
-let vnet = null;
+let vnet = null, lastGood = Date.now(), resets = 0;
 function startViewer() {
   if (!window.RTCPeerConnection || !window.Peer) {
     setStatus("Unsupported browser", "wait"); $("idle").hidden = false;
@@ -104,9 +120,10 @@ function startViewer() {
     return;
   }
   vnet = new ViewerNet({
-    Peer: window.Peer, hostId: HOST_ID, peerOpts: peerOpts(),
+    Peer: window.Peer, hostId: HOST_ID, peerOpts: peerOpts, // no onLog: viewers do no logging
     handlers: {
-      onStatus: setStatus, onLog: nlog, onMessage: onHostMsg, onCount: (n) => ($("count").textContent = n),
+      onStatus: setStatus, onMessage: onHostMsg, onCount: (n) => ($("count").textContent = n),
+      onOpen: () => { if (typeof hostAttemptActive === "function" && hostAttemptActive()) abortHost(); }, // a host is live -> this device stays a viewer
       onStream: (s, meta, call) => {
         if (meta.seq && meta.seq < lastSeq) return false;          // stale call from an older broadcast
         if (meta.seq) lastSeq = meta.seq;
@@ -118,6 +135,15 @@ function startViewer() {
   vnet.start();
   window.addEventListener("online", () => vnet.reconnectNow());
   document.addEventListener("visibilitychange", () => { if (!document.hidden) vnet.reconnectNow(); });
+  setInterval(watchdog, 5000);
+}
+/* Retry loop: if the live connection is not established (or stalls), reset it; after 3 resets reload the page. Repeats until live. */
+function watchdog() {
+  if (isAdmin || !vnet || (typeof hostAttemptActive === "function" && hostAttemptActive())) return;
+  if (vnet.connOpen() && (!vnet.wanted || vnet.streamOk)) { lastGood = Date.now(); resets = 0; return; }
+  if (Date.now() - lastGood < (vnet.connOpen() ? 25000 : 40000)) return;
+  lastGood = Date.now();
+  if (++resets >= 3) location.reload(); else vnet.hardReset();
 }
 function onHostMsg(m) {
   if (m.t === "ctl") { if (curType === "url") applyCtl(m.a, m.v); return; } // admin video controls (link videos only)
@@ -138,9 +164,22 @@ function applyCtl(a, v) { // runs on the admin AND on viewers (link videos)
   if (a === "play") el.play().catch(() => {}); else if (a === "pause") el.pause();
   else if (a === "seek") el.currentTime = v; else if (a === "loop") el.loop = !!v;
 }
-/* viewer mute button */
-$("volBtn").onclick = () => { vmuted = !vmuted; player.muted = vmuted; ytCmd(vmuted ? "mute" : "unMute"); $("volBtn").textContent = vmuted ? "🔇" : "🔊"; };
-$("closeDrawer").onclick = () => ($("drawer").hidden = true);
+/* ---------- viewer sound is ALWAYS on (no mute controls exist) ---------- */
+function forceSound() {
+  if (isAdmin || !unlocked) return;
+  if (player.muted) player.muted = false;
+  if (fileVid.muted) fileVid.muted = false;
+  if (player.volume < 1) player.volume = 1;
+  if (!yt.hidden) { ytCmd("unMute"); ytCmd("setVolume", [100]); }
+}
+player.addEventListener("volumechange", forceSound);
+setInterval(forceSound, 2000);
+/* hidden admin entry for viewers (no visible button): tap the screen 5 times quickly, or open the page with #admin */
+let taps = [];
+$("stage").addEventListener("pointerdown", () => {
+  const n = Date.now(); taps = taps.filter((t) => n - t < 2000); taps.push(n);
+  if (taps.length >= 5 && !isAdmin) { taps = []; if (typeof openLogin === "function") openLogin(); }
+});
 
 /* ---------- install to home screen (PWA) + offline shell ---------- */
 let installEvt = null;
@@ -155,9 +194,12 @@ $("installBtn").onclick = async () => {
 if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) navigator.serviceWorker.register("sw.js").catch(() => {});
 
 /* ---------- start: everyone begins as a viewer ---------- */
-if (window.Peer) startViewer();
-else { // PeerJS 1.5 failed on this browser: fall back to the older 1.3.2 build
-  const f = document.createElement("script");
-  f.src = "https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.3.2/peerjs.min.js";
-  f.onload = f.onerror = startViewer; document.head.appendChild(f);
-}
+const iceReady = loadIce();
+iceReady.then(() => {
+  if (window.Peer) startViewer();
+  else { // PeerJS 1.5 failed on this browser: fall back to the older 1.3.2 build
+    const f = document.createElement("script");
+    f.src = "https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.3.2/peerjs.min.js";
+    f.onload = f.onerror = startViewer; document.head.appendChild(f);
+  }
+});

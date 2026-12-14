@@ -18,7 +18,7 @@
     constructor(o) {
       this.Peer = o.Peer; this.hostId = o.hostId; this.peerOpts = o.peerOpts || {}; this.h = o.handlers || {}; this.T = o.timers || G;
       this.peer = null; this.conn = null; this.call = null; this.streamOk = false; this.wanted = false;
-      this.stopped = false; this.connecting = false; this.backoff = 500; this.rx = 0; this.t = {};
+      this.stopped = false; this.connecting = false; this.backoff = 500; this.rx = 0; this.t = {}; this.attempt = 0;
     }
     log(m) { this.h.onLog && this.h.onLog("viewer: " + m); }
     status(t, c) { this.h.onStatus && this.h.onStatus(t, c); }
@@ -30,6 +30,8 @@
       Object.keys(this.t).forEach((k) => { this.T.clearTimeout(this.t[k]); this.T.clearInterval(this.t[k]); });
       this.dropConn(); const p = this.peer; this.peer = null; p && safe(() => p.destroy());
     }
+    /* full reset: new peer, new ICE attempt (used by the app watchdog) */
+    hardReset() { if (this.stopped) return; this.backoff = 500; this.log("hard reset"); this.createPeer(); }
     /* call when the browser says we are online / the tab is visible again */
     reconnectNow() {
       if (this.stopped) return; this.backoff = 500;
@@ -42,7 +44,8 @@
       const old = this.peer; this.peer = null; old && safe(() => old.destroy());
       this.dropConn(); this.streamOk = false;
       this.status("Connecting…", "wait"); this.log("creating peer");
-      const p = (this.peer = new this.Peer(this.peerOpts));
+      const opts = typeof this.peerOpts === "function" ? this.peerOpts(this.attempt) : this.peerOpts; this.attempt++; // function form lets the app switch ICE policy per attempt
+      const p = (this.peer = new this.Peer(opts));
       const mine = () => p === this.peer && !this.stopped;
       p.on("open", () => { if (mine()) { this.log("signalling open"); this.connectHost(); } });
       p.on("call", (c) => { if (mine()) this.onCall(c); });
@@ -148,7 +151,7 @@
       const p = (this.peer = new this.Peer(this.hostId, this.peerOpts));
       this.h.onPeer && this.h.onPeer(p);
       const mine = () => p === this.peer && !this.stopped;
-      p.on("open", () => { if (!mine()) return; this.taken = 0; this.log("registered as host"); this.status("Hosting", "live"); });
+      p.on("open", () => { if (!mine()) return; this.taken = 0; this.log("registered as host"); this.status("Hosting", "live"); this.h.onReady && this.h.onReady(); });
       p.on("disconnected", () => {
         if (!mine()) return; this.log("signalling lost"); this.status("Host reconnecting…", "wait");
         const rc = () => { if (!mine() || !p.disconnected) return; if (p.destroyed) return this.claim(); safe(() => p.reconnect()); this.later("rc", rc, 3000); };
@@ -160,6 +163,7 @@
         if (t === "unavailable-id") {
           this.taken++; this.status(this.taken > 4 ? "Room in use by another admin tab" : "Reclaiming room…", "wait");
           this.peer = null; safe(() => p.destroy());
+          this.h.onTaken && this.h.onTaken(this.taken); // someone already owns the host id: live host or ghost
           this.later("claim", () => this.claim(), Math.min(2000 + this.taken * 500, 6000));
         }
       });

@@ -4,36 +4,65 @@ function bumpSeq() { state.seq = Math.max(Date.now(), state.seq + 1); } // time-
 const pub = () => ({ slots: state.slots, current: state.current, seq: state.seq, viewers: conns.size, mirror: state.mirror });
 function broadcast() { $("count").textContent = conns.size; conns.forEach((c) => c.open && c.send(pub())); }
 
-/* ---------- host networking (uses HostNet from net.js) ---------- */
-let hnet = null;
+/* ---------- host networking (uses HostNet from net.js): one direct peer connection per viewer, no cap ---------- */
+let hnet = null, hostAttempt = false, tuneTimer = 0;
+const hostAttemptActive = () => hostAttempt;
 function startHost() {
+  hostAttempt = true;
   hnet = new HostNet({
-    Peer: window.Peer, hostId: HOST_ID, peerOpts: peerOpts(), conns,
+    Peer: window.Peer, hostId: HOST_ID, peerOpts: peerOpts(0), conns,
     handlers: {
-      onStatus: setStatus, onLog: nlog, onPeer: (p) => (peer = p),
+      onStatus: (t, c) => { if (isAdmin) setStatus(t, c); }, onLog: nlog, onPeer: (p) => (peer = p),
+      onReady: becomeAdmin,                                   // we own the host id: this device is the host
+      onTaken: (n) => {                                       // host id already owned by someone else
+        if (!hostAttempt) return;
+        if (vnet && vnet.connOpen()) abortHost();             // a host is LIVE -> stay a viewer
+        else if (n >= 10) abortHost("Could not take the host role. Another session may still be live.");
+      },
       onJoin: (conn) => { conn.send(pub()); if (liveStream) callViewer(conn.peer); },
-      onWant: (id) => { if (!liveStream) return; const old = calls.get(id); if (old) { try { old.close(); } catch (_) {} } callViewer(id); }, // viewer asked for the video
-      onViewers: (n) => { $("count").textContent = n; $("shareCount").textContent = n; broadcast(); },
+      onWant: (id) => { if (!liveStream) return; const old = calls.get(id); if (old) { try { old.close(); } catch (_) {} } callViewer(id); },
+      onViewers: (n) => { $("count").textContent = n; $("shareCount").textContent = n; broadcast(); clearTimeout(tuneTimer); tuneTimer = setTimeout(tuneAll, 1500); },
     },
   });
   hnet.start();
 }
+/* Single active host: a second device can never claim the role; it is routed back to the live viewer instead */
+function abortHost(msg) {
+  hostAttempt = false; if (hnet) { hnet.stop(); hnet = null; } peer = null;
+  toast(msg || "A host is already live. You are watching as a viewer.");
+  if (vnet) vnet.reconnectNow();
+}
+function becomeAdmin() {
+  if (isAdmin || !hostAttempt) return;
+  hostAttempt = false; isAdmin = true; if (vnet) vnet.stop();
+  document.body.classList.add("admin");
+  teardown(); $("idle").hidden = false; $("unmute").hidden = true; $("idle").firstElementChild.textContent = "Pick a queue and press Go live.";
+  try { const s = JSON.parse(localStorage.getItem("p2p_slots")); if (Array.isArray(s) && s.length) state.slots = s; } catch (_) {}
+  localFiles.length = 0; state.slots.forEach(() => localFiles.push(null));
+  setStatus("Hosting", "live"); renderSlots(); $("drawer").hidden = false;
+  $("shareLink").value = location.origin + location.pathname.replace(/index\.html$/, "");
+}
+/* quality per viewer shrinks as the audience grows, so more viewers never means failures */
+function perViewerBitrate() { return Math.max(CONFIG.MIN_BITRATE, Math.min(CONFIG.MAX_BITRATE, Math.floor(CONFIG.HOST_UPLOAD_BPS / Math.max(1, conns.size)))); }
+function tuneCall(call) {
+  try {
+    const rate = perViewerBitrate();
+    call.peerConnection.getSenders().forEach((s) => {
+      if (!s.track || s.track.kind !== "video") return;
+      s.track.contentHint = "detail";
+      const p = s.getParameters(); if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+      p.encodings[0].maxBitrate = rate; p.degradationPreference = "maintain-resolution";
+      s.setParameters(p).catch(() => {});
+    });
+  } catch (_) {}
+}
+function tuneAll() { calls.forEach(tuneCall); }
 function callViewer(id) {
   if (!peer || !liveStream) return;
   const call = peer.call(id, liveStream, { metadata: { seq: state.seq } });
   calls.set(id, call);
   call.on("close", () => { if (calls.get(id) === call) calls.delete(id); });
-  setTimeout(() => { // high bitrate cap, prefer resolution
-    try {
-      call.peerConnection.getSenders().forEach((s) => {
-        if (!s.track || s.track.kind !== "video") return;
-        s.track.contentHint = "detail";
-        const p = s.getParameters(); if (!p.encodings || !p.encodings.length) p.encodings = [{}];
-        p.encodings[0].maxBitrate = CONFIG.MAX_BITRATE; p.degradationPreference = "maintain-resolution";
-        s.setParameters(p).catch(() => {});
-      });
-    } catch (_) {}
-  }, 400);
+  setTimeout(() => tuneCall(call), 400);
 }
 function stopLive() {
   calls.forEach((c) => c.close()); calls.clear();
@@ -91,7 +120,7 @@ async function playSlot(i) {
   } catch (e) { toast("Could not start this source: " + e.message); stopLive(); return; }
   curType = it.type; state.current = i; bumpSeq();
   applyMirror(state); broadcast();
-  if (liveStream) conns.forEach((_, id) => callViewer(id));
+  if (liveStream) { let k = 0; conns.forEach((_, id) => setTimeout(() => callViewer(id), 120 * k++)); } // staggered so hundreds of viewers do not stall the host
   renderSlots();
 }
 /* Flip front/back camera while live: swap the video track inside existing calls (no reconnect) */
@@ -112,7 +141,7 @@ async function flipCamera() {
   broadcast(); renderSlots();
 }
 function playNext() {
-  for (let i = state.current + 1; i < 3; i++) if (state.slots[i].type) return playSlot(i);
+  for (let i = state.current + 1; i < state.slots.length; i++) if (state.slots[i].type) return playSlot(i);
   stopAll();
 }
 function stopAll() { stopLive(); teardown(); $("idle").hidden = false; state.current = -1; bumpSeq(); applyMirror(state); broadcast(); renderSlots(); }
@@ -121,7 +150,7 @@ function stopAll() { stopLive(); teardown(); $("idle").hidden = false; state.cur
 function save() { try { localStorage.setItem("p2p_slots", JSON.stringify(state.slots.map((s) => (s.type === "url" ? s : {})))); } catch (_) {} }
 function setSlot(i, obj) { state.slots[i] = obj; if (obj.type !== "file") localFiles[i] = null; save(); broadcast(); renderSlots(); }
 function move(i, d) {
-  const j = i + d; if (j < 0 || j > 2) return;
+  const j = i + d; if (j < 0 || j >= state.slots.length) return;
   [state.slots[i], state.slots[j]] = [state.slots[j], state.slots[i]];
   [localFiles[i], localFiles[j]] = [localFiles[j], localFiles[i]];
   if (state.current === i) state.current = j; else if (state.current === j) state.current = i;
@@ -141,17 +170,17 @@ function refreshCtrl() {
 }
 function renderSlots() {
   $("slots").innerHTML = state.slots.map((s, i) => {
-    const t = s.type, sel = (k) => (t === k ? "sel" : "");
+    const t = s.type, sel = (k) => (t === k ? "sel" : ""), many = state.slots.length > 1;
     return `<div class="slot ${i === state.current ? "on" : ""}">
-      <div class="top"><b>${i + 1}</b><span class="title">${t ? esc(s.title || t) : "Empty slot"}</span>${i === state.current ? '<span class="chip">Live</span>' : ""}</div>
-      <div class="row"><input data-url="${i}" placeholder="Paste YouTube / .mp4 / .m3u8 link" value="${t === "url" ? esc(s.url) : ""}"><button data-a="url" data-i="${i}" class="${sel("url")}">Set</button></div>
+      <div class="top"><b>${i + 1}</b><span class="title">${t ? esc(s.title || t) : "Queue " + (i + 1) + " (empty)"}</span>${i === state.current ? '<span class="chip">Live</span>' : ""}</div>
+      <div class="row"><input data-url="${i}" placeholder="Paste any video link: YouTube, Facebook, .mp4, .m3u8…" value="${t === "url" ? esc(s.url) : ""}"><button data-a="url" data-i="${i}" class="${sel("url")}">Set</button></div>
       <div class="row">
         <button data-a="file" data-i="${i}" class="${sel("file")}">📁 File</button>
         <button data-a="camera" data-i="${i}" class="${sel("camera")}">📷 Camera</button>
         <button data-a="screen" data-i="${i}" class="${sel("screen")}">🖥 Screen</button></div>
       ${t === "camera" ? `<div class="row"><button data-a="facing" data-i="${i}">🔄 ${s.facing === "environment" ? "Back" : "Front"} camera: tap to switch</button></div>` : ""}
       <div class="row"><button class="go" data-a="play" data-i="${i}">▶ Go live</button>
-        <button data-a="up" data-i="${i}" aria-label="Move up">↑</button><button data-a="down" data-i="${i}" aria-label="Move down">↓</button><button data-a="clear" data-i="${i}" aria-label="Clear">✕</button></div>
+        <button data-a="up" data-i="${i}" aria-label="Move up">↑</button><button data-a="down" data-i="${i}" aria-label="Move down">↓</button><button data-a="clear" data-i="${i}" aria-label="Clear">✕</button>${many ? `<button data-a="remove" data-i="${i}" aria-label="Remove queue">🗑</button>` : ""}</div>
     </div>`;
   }).join("");
   refreshCtrl();
@@ -159,7 +188,7 @@ function renderSlots() {
 $("slots").onclick = (e) => {
   const b = e.target.closest("button"); if (!b) return;
   const i = +b.dataset.i, a = b.dataset.a;
-  if (a === "url") { const u = document.querySelector(`[data-url="${i}"]`).value.trim(); if (u) setSlot(i, { type: "url", url: u, title: ytId(u) ? "YouTube video" : u.split("/").pop() }); }
+  if (a === "url") { const u = document.querySelector(`[data-url="${i}"]`).value.trim(); if (u) setSlot(i, { type: "url", url: u, title: parseLink(u).label }); }
   else if (a === "file") { pickIdx = i; $("filePick").click(); }
   else if (a === "camera") setSlot(i, { type: "camera", title: "Live camera", facing: "user" });
   else if (a === "screen") setSlot(i, { type: "screen", title: "Screen share" });
@@ -170,7 +199,13 @@ $("slots").onclick = (e) => {
   else if (a === "play") playSlot(i);
   else if (a === "up" || a === "down") move(i, a === "up" ? -1 : 1);
   else if (a === "clear") setSlot(i, {});
+  else if (a === "remove" && state.slots.length > 1) {
+    const live = i === state.current; state.slots.splice(i, 1); localFiles.splice(i, 1);
+    if (live) stopAll(); else if (state.current > i) state.current--;
+    save(); broadcast(); renderSlots();
+  }
 };
+$("addQueue").onclick = () => { state.slots.push({}); localFiles.push(null); save(); broadcast(); renderSlots(); toast("Queue " + state.slots.length + " added"); };
 $("filePick").onchange = (e) => {
   const f = e.target.files[0]; if (!f) return;
   setSlot(pickIdx, { type: "file", title: f.name }); localFiles[pickIdx] = f; e.target.value = "";
@@ -203,7 +238,7 @@ setInterval(() => { // progress bar
   $("timeLbl").textContent = fmt(el.currentTime) + " / " + fmt(el.duration);
 }, 500);
 
-/* ---------- admin login ---------- */
+/* ---------- admin login (PIN, then single-host check) ---------- */
 function openLogin() { if (isAdmin) { $("drawer").hidden = false; return; } $("pinModal").hidden = false; $("pin").focus(); }
 $("adminBtn").onclick = openLogin;
 $("pinCancel").onclick = () => ($("pinModal").hidden = true);
@@ -211,15 +246,11 @@ $("pinForm").onsubmit = (e) => {
   e.preventDefault();
   if ($("pin").value !== CONFIG.ADMIN_PIN) { $("pinErr").hidden = false; return; }
   $("pinModal").hidden = true; $("pin").value = ""; $("pinErr").hidden = true;
-  isAdmin = true; $("unmute").hidden = true; $("volBtn").hidden = true;
-  if (vnet) vnet.stop(); peer = null;
-  teardown(); $("idle").hidden = false; $("idle").firstElementChild.textContent = "Pick a slot and press Go live.";
-  try { const s = JSON.parse(localStorage.getItem("p2p_slots")); if (s && s.length === 3) state.slots = s; } catch (_) {}
-  startHost(); renderSlots(); $("drawer").hidden = false; $("shareLink").value = location.origin + location.pathname.replace(/index\.html$/, "");
+  if (hostAttempt) return;
+  toast("Checking for a live host…"); startHost();   // becomes admin only if nobody else is live
 };
 if (location.hash === "#admin" || /\/admin\/?$/.test(location.pathname)) openLogin();
 window.addEventListener("hashchange", () => location.hash === "#admin" && openLogin());
-
 
 /* ---------- popup tabs + share ---------- */
 document.querySelectorAll(".tabs button").forEach((b) => (b.onclick = () => {
