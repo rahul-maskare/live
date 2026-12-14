@@ -36,6 +36,7 @@
 <button id="adminBtn">Admin Panel</button>
 <button id="flipFab" hidden>🔄 Flip camera</button>
 <div id="toast" hidden></div>
+<pre id="logBox" hidden></pre>
 
 <div id="pinModal" hidden>
   <form id="pinForm">
@@ -46,9 +47,20 @@
   </form>
 </div>
 
-<aside id="drawer" hidden>
-  <header><h2>Broadcast studio</h2><button id="closeDrawer" aria-label="Close">✕</button></header>
-  <div class="card" id="ctrl" hidden>
+<!-- Admin popup (tabs): the stream keeps playing behind it -->
+<div id="drawer" class="modal" hidden>
+  <section class="dlg" role="dialog" aria-label="Admin panel">
+    <header><h2>Admin panel</h2><button id="closeDrawer" aria-label="Close">✕</button></header>
+    <nav class="tabs"><button data-tab="tabQueue" class="on">Queue</button><button data-tab="tabCtrl">Live controls</button><button data-tab="tabShare">Share</button></nav>
+    <div id="tabQueue" class="tab">
+      <label class="auto"><input type="checkbox" id="autoNext" checked> Auto-play next when a video ends</label>
+      <div id="slots"></div>
+      <button id="stopAll" class="danger">Stop broadcast</button>
+      <input type="file" id="filePick" accept="video/*" hidden>
+    </div>
+    <div id="tabCtrl" class="tab" hidden>
+      <p id="noLive" class="hint">Nothing is live yet. Press “Go live” on a slot in the Queue tab.</p>
+      <div class="card" id="ctrl" hidden>
     <b>Live controls</b>
     <div id="audioRow"><small>🔊 Audio level (what viewers hear)</small><div class="bar"><i id="meterI"></i></div></div>
     <label id="volRow">Broadcast volume<input type="range" id="sendVol" min="0" max="100" value="100"></label>
@@ -62,12 +74,15 @@
     <div class="tools" id="camRow"><button id="flipBtn">🔄 Flip front / back</button></div>
     <label class="chk" id="mirrorRow"><input type="checkbox" id="mirrorCk" checked> Mirror camera view (viewers too)</label>
   </div>
-  <label class="auto"><input type="checkbox" id="autoNext" checked> Auto-play next when a video ends</label>
-  <div id="slots"></div>
-  <button id="stopAll" class="danger">Stop broadcast</button>
-  <p class="hint">Keep this tab open while broadcasting. Files, camera and screen stream straight from this device.</p>
-  <input type="file" id="filePick" accept="video/*" hidden>
-</aside>
+    </div>
+    <div id="tabShare" class="tab" hidden>
+      <p class="hint">Send this link to viewers. They connect automatically, no login.</p>
+      <div class="row"><input id="shareLink" readonly><button id="copyLink">Copy</button></div>
+      <p class="hint">Viewers connected now: <b id="shareCount">0</b></p>
+      <p class="hint">Keep this tab open while broadcasting. Tap the status badge (top left) any time to see the connection log.</p>
+    </div>
+  </section>
+</div>
 
 <script>
 /* Old WebViews expose WebRTC with a vendor prefix; show script errors on screen (useful on TVs) */
@@ -76,6 +91,9 @@ window.onerror = function (m) { var i = document.getElementById("idle"); if (i) 
 </script>
 <!-- defer = page paints first, scripts run in order afterwards. HLS.js is loaded only when an .m3u8 is played. -->
 <script defer src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script defer src="config.js"></script>
+<script defer src="net.js"></script>
 <script defer src="app.js"></script>
+<script defer src="admin.js"></script>
 </body>
 </html>
