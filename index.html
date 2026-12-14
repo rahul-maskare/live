@@ -19,6 +19,7 @@
 <body>
 <main id="stage">
   <video id="player" playsinline autoplay muted></video>
+  <video id="fileVid" playsinline hidden></video>
   <iframe id="yt" hidden allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen></iframe>
   <div id="idle"><p>Waiting for the host to start the broadcast…</p></div>
   <button id="unmute">▶ Tap or press OK to watch with sound in fullscreen</button>
@@ -27,6 +28,7 @@
 <div id="hud">
   <span id="status" class="badge wait">Connecting…</span>
   <span class="badge">👁 <span id="count">0</span> watching</span>
+  <button id="volBtn" title="Mute / unmute">🔊</button>
 </div>
 
 <button id="installBtn" hidden>⬇ Install app</button>
@@ -46,10 +48,19 @@
 
 <aside id="drawer" hidden>
   <header><h2>Broadcast studio</h2><button id="closeDrawer" aria-label="Close">✕</button></header>
-  <div class="card" id="camTools" hidden>
-    <b>Camera is live</b>
-    <div class="tools"><button id="flipBtn">🔄 Flip front / back</button></div>
-    <label><input type="checkbox" id="mirrorCk" checked> Mirror camera view (viewers too)</label>
+  <div class="card" id="ctrl" hidden>
+    <b>Live controls</b>
+    <div id="audioRow"><small>🔊 Audio level (what viewers hear)</small><div class="bar"><i id="meterI"></i></div></div>
+    <label id="volRow">Broadcast volume<input type="range" id="sendVol" min="0" max="100" value="100"></label>
+    <label id="monRow">Your own volume<input type="range" id="monVol" min="0" max="100" value="100"></label>
+    <div class="tools" id="avRow"><button id="muteBtn" data-m="0">🎤 Mute audio</button><button id="vidBtn">🙈 Hide video</button></div>
+    <div id="vidCtl">
+      <div class="tools"><button id="back10">⏪ 10s</button><button id="playPause">⏯ Play / Pause</button><button id="fwd10">10s ⏩</button></div>
+      <div id="seekRow"><input type="range" id="seek" min="0" max="1000" value="0"><small id="timeLbl">0:00 / 0:00</small></div>
+      <label class="chk"><input type="checkbox" id="loopCk"> Loop video</label>
+    </div>
+    <div class="tools" id="camRow"><button id="flipBtn">🔄 Flip front / back</button></div>
+    <label class="chk" id="mirrorRow"><input type="checkbox" id="mirrorCk" checked> Mirror camera view (viewers too)</label>
   </div>
   <label class="auto"><input type="checkbox" id="autoNext" checked> Auto-play next when a video ends</label>
   <div id="slots"></div>

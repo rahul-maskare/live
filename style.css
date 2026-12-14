@@ -70,3 +70,12 @@ button:focus,input:focus{outline:2px solid var(--accent);outline-offset:2px}
 .go{background:var(--accent)!important;color:#000;border:0;font-weight:700;flex:3!important}
 .card{background:var(--ink);border:1px solid var(--line);border-radius:10px;padding:.7rem;display:grid;gap:.5rem}
 .card .tools{display:flex;gap:.5rem}.card .tools button{flex:1}
+
+/* ---- v3: live controls ---- */
+#hud button{padding:.15rem .6rem;border-radius:99px;background:rgba(7,8,12,.7)}
+.card label{display:grid;gap:.25rem;font-size:.85rem}
+.card label.chk{display:flex;align-items:center;gap:.4rem}
+.card input[type=range]{width:100%;accent-color:var(--accent)}
+.card small{color:#8d93a8}
+.bar{height:8px;border-radius:99px;background:var(--line);overflow:hidden;margin-top:.3rem}
+.bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--live),var(--accent));transition:width .1s}

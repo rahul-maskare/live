@@ -13,7 +13,7 @@
  * ===================================================================== */
 const CONFIG = {
   ROOM_ID: "my-cinema-room-8841",
-  ADMIN_PIN: "1234",
+  ADMIN_PIN: "7489",
   MAX_BITRATE: 25000000,
   ICE_SERVERS: [
     { urls: "stun:stun.l.google.com:19302" },
@@ -32,7 +32,9 @@ let lastSeq = -1;
 let state = { slots: [{}, {}, {}], current: -1, seq: 0, viewers: 0, mirror: true };
 const localFiles = [null, null, null];
 const conns = new Map(), calls = new Map();
-let liveStream = null, autoNext = true, pickIdx = 0;
+let liveStream = null, rawStream = null, autoNext = true, pickIdx = 0, curType = null, vmuted = false, dragging = false, ytPaused = false;
+let actx, dest, sendGain, monGain, srcNode, meterAn, meterTimer = 0; // Web Audio graph (admin): source -> sendGain -> dest (to viewers)
+const fileVid = $("fileVid");
 
 /* ---------- helpers ---------- */
 const esc = (s = "") => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -53,12 +55,13 @@ function teardown() {
   if (hls) { hls.destroy(); hls = null; }
   yt.src = "about:blank"; yt.hidden = true;
   player.hidden = false; player.pause(); player.removeAttribute("src"); player.srcObject = null; player.load();
+  player.loop = fileVid.loop = false; fileVid.pause(); fileVid.removeAttribute("src"); fileVid.hidden = true; fileVid.load();
 }
 function tryPlay() { // sound first, fall back to muted autoplay
   player.play().catch(() => { if (!player.muted) { player.muted = true; player.play().catch(() => {}); } });
 }
 function showItem(item) {
-  teardown();
+  teardown(); curType = item && item.type;
   $("unmute").hidden = unlocked || isAdmin;
   if (!item || !item.type) { $("idle").hidden = false; return; }
   $("idle").hidden = true;
@@ -79,7 +82,7 @@ function showItem(item) {
 }
 function showStream(s) {
   teardown(); $("idle").hidden = true;
-  player.muted = false; player.srcObject = s; tryPlay();
+  player.muted = vmuted; player.srcObject = s; tryPlay();
   $("unmute").hidden = unlocked;
 }
 player.onended = () => { if (isAdmin && autoNext) playNext(); };
@@ -98,10 +101,10 @@ function goFullscreen() {
   try { const r = f.call(d); if (r && r.catch) r.catch(() => {}); } catch (_) {}
 }
 function unlock(e) {
-  if (e && e.target && e.target.closest && e.target.closest("#adminBtn,#pinModal,#drawer,#fsBtn,#installBtn,#flipFab")) return;
+  if (e && e.target && e.target.closest && e.target.closest("#adminBtn,#pinModal,#drawer,#fsBtn,#installBtn,#flipFab,#volBtn")) return;
   if (unlocked) return;
   unlocked = true;
-  if (!isAdmin) player.muted = false;
+  if (!isAdmin) player.muted = vmuted;
   yt.contentWindow && yt.contentWindow.postMessage(JSON.stringify({ event: "command", func: "unMute", args: [] }), "*");
   $("unmute").hidden = true; goFullscreen();
   GESTURES.forEach((t) => document.removeEventListener(t, unlock, true));
@@ -143,6 +146,7 @@ function connectHost() {
   hostConn.on("close", () => { setStatus("Reconnecting…", "wait"); setTimeout(connectHost, 1500); });
 }
 function onHostMsg(m) {
+  if (m.t === "ctl") { if (curType === "url") applyCtl(m.a, m.v); return; } // admin video controls (link videos only)
   $("count").textContent = m.viewers;
   applyMirror(m);
   if (m.seq !== lastSeq) { lastSeq = m.seq; showItem(m.slots[m.current]); }
@@ -183,28 +187,59 @@ function callViewer(id) {
 }
 function stopLive() {
   calls.forEach((c) => c.close()); calls.clear();
-  if (liveStream) { liveStream.getTracks().forEach((t) => t.stop()); liveStream = null; }
+  if (rawStream) { rawStream.getTracks().forEach((t) => t.stop()); rawStream = null; }
+  liveStream = null;
+  if (srcNode) { try { srcNode.disconnect(); } catch (_) {} srcNode = null; }
 }
 const camConstraints = (f, exact) => ({ facingMode: exact ? { exact: f } : { ideal: f }, width: { ideal: 1920 }, height: { ideal: 1080 } });
 
+/* ---- audio: everything sent to viewers goes through one Web Audio graph, so camera mic,
+   screen audio and video-file sound all reach viewers, with volume / mute control ---- */
+function audioInit() {
+  if (actx) return;
+  actx = new (window.AudioContext || window.webkitAudioContext)();
+  dest = actx.createMediaStreamDestination(); sendGain = actx.createGain(); monGain = actx.createGain();
+  sendGain.connect(dest); monGain.connect(actx.destination);          // viewers / admin's own speakers
+  meterAn = actx.createAnalyser(); meterAn.fftSize = 256; sendGain.connect(meterAn);
+  applyGains();
+}
+function routeAudio(node, monitor) { // monitor = let the admin hear it too (not for the mic: echo)
+  audioInit();
+  if (srcNode) { try { srcNode.disconnect(); } catch (_) {} }
+  srcNode = node; node.connect(sendGain); if (monitor) node.connect(monGain);
+}
+async function getCam(f) {
+  const v = camConstraints(f);
+  try { return await navigator.mediaDevices.getUserMedia({ video: v, audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }); }
+  catch (e) {
+    if (["NotAllowedError", "NotFoundError", "OverconstrainedError"].includes(e.name)) { toast("Microphone unavailable: streaming video without sound"); return navigator.mediaDevices.getUserMedia({ video: v }); }
+    throw e;
+  }
+}
 async function playSlot(i) {
   const it = state.slots[i]; if (!it || !it.type) return;
   if (it.type === "file" && !localFiles[i]) return toast("Select the video file again: browsers can't keep local files after a reload.");
-  stopLive(); teardown(); $("idle").hidden = true; $("unmute").hidden = true;
+  audioInit(); actx.resume(); // inside the click, so the browser allows audio
+  stopLive(); teardown(); $("idle").hidden = true; $("unmute").hidden = true; $("loopCk").checked = false; ytPaused = false;
   try {
     if (it.type === "url") showItem(it);
     else if (it.type === "file") {
-      player.muted = false; player.src = URL.createObjectURL(localFiles[i]); await player.play();
-      liveStream = (player.captureStream || player.mozCaptureStream).call(player);
+      fileVid.hidden = false; player.hidden = true; fileVid.muted = false; fileVid.volume = 1;
+      fileVid.src = URL.createObjectURL(localFiles[i]); await fileVid.play();
+      rawStream = (fileVid.captureStream || fileVid.mozCaptureStream).call(fileVid);
+      if (!fileVid._n) fileVid._n = actx.createMediaElementSource(fileVid); // reliable file audio
+      routeAudio(fileVid._n, true);
     } else {
-      liveStream = it.type === "camera"
-        ? await navigator.mediaDevices.getUserMedia({ video: camConstraints(it.facing || "user"), audio: true })
-        : await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
-      player.muted = true; player.srcObject = liveStream; player.play();
-      liveStream.getVideoTracks()[0].onended = stopAll;
+      rawStream = it.type === "camera" ? await getCam(it.facing || "user") : await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      const at = rawStream.getAudioTracks();
+      if (at.length) routeAudio(actx.createMediaStreamSource(new MediaStream(at)), false);
+      else toast(it.type === "screen" ? "No audio shared. Tick “Share audio” in the picker." : "No microphone audio captured");
+      rawStream.getVideoTracks()[0].onended = stopAll;
     }
-  } catch (e) { toast("Could not start this source: " + e.message); return; }
-  state.current = i; state.seq++;
+    if (rawStream) liveStream = new MediaStream([...rawStream.getVideoTracks(), ...dest.stream.getAudioTracks()]);
+    if (liveStream && (it.type === "camera" || it.type === "screen")) { player.muted = true; player.srcObject = liveStream; player.play().catch(() => {}); }
+  } catch (e) { toast("Could not start this source: " + e.message); stopLive(); return; }
+  curType = it.type; state.current = i; state.seq++;
   applyMirror(state); broadcast();
   if (liveStream) conns.forEach((_, id) => callViewer(id));
   renderSlots();
@@ -221,7 +256,7 @@ async function flipCamera() {
     catch (_) { toast("That camera isn't available"); nt = (await navigator.mediaDevices.getUserMedia({ video: camConstraints(from) })).getVideoTracks()[0]; }
   } catch (e) { toast("Camera error: " + e.message); return stopAll(); }
   nt.contentHint = "detail"; nt.onended = stopAll;
-  liveStream.removeTrack(old); liveStream.addTrack(nt);
+  liveStream.removeTrack(old); liveStream.addTrack(nt); rawStream.removeTrack(old); rawStream.addTrack(nt);
   calls.forEach((c) => { try { c.peerConnection.getSenders().forEach((s) => { if (s.track && s.track.kind === "video") s.replaceTrack(nt); }); } catch (_) {} });
   player.srcObject = liveStream; player.play().catch(() => {});
   broadcast(); renderSlots();
@@ -242,9 +277,17 @@ function move(i, d) {
   if (state.current === i) state.current = j; else if (state.current === j) state.current = i;
   save(); broadcast(); renderSlots();
 }
-function refreshCam() {
-  const it = state.slots[state.current], on = isAdmin && !!liveStream && !!it && it.type === "camera";
-  $("camTools").hidden = !on; $("flipFab").hidden = !on;
+function refreshCtrl() {
+  const it = state.slots[state.current], t = isAdmin && it ? it.type : null, live = !!liveStream;
+  const show = (id, f) => ($(id).hidden = !f);
+  show("ctrl", !!t); show("flipFab", t === "camera" && live);
+  if (!t) { clearInterval(meterTimer); meterTimer = 0; return; }
+  const yTube = t === "url" && !yt.hidden, media = t === "file" || t === "url";
+  show("audioRow", live); show("volRow", live); show("avRow", live); show("monRow", media);
+  show("vidCtl", media); show("seekRow", !yTube); show("camRow", t === "camera" && live); show("mirrorRow", t === "camera");
+  const vt = live && liveStream.getVideoTracks()[0]; if (vt) $("vidBtn").textContent = vt.enabled ? "🙈 Hide video" : "👁 Show video";
+  if (live && !meterTimer) meterTimer = setInterval(drawMeter, 120);
+  if (!live) { clearInterval(meterTimer); meterTimer = 0; }
 }
 function renderSlots() {
   $("slots").innerHTML = state.slots.map((s, i) => {
@@ -261,7 +304,7 @@ function renderSlots() {
         <button data-a="up" data-i="${i}" aria-label="Move up">↑</button><button data-a="down" data-i="${i}" aria-label="Move down">↓</button><button data-a="clear" data-i="${i}" aria-label="Clear">✕</button></div>
     </div>`;
   }).join("");
-  refreshCam();
+  refreshCtrl();
 }
 $("slots").onclick = (e) => {
   const b = e.target.closest("button"); if (!b) return;
@@ -286,6 +329,39 @@ $("autoNext").onchange = (e) => (autoNext = e.target.checked);
 $("mirrorCk").onchange = (e) => { state.mirror = e.target.checked; applyMirror(state); broadcast(); };
 $("flipBtn").onclick = flipCamera; $("flipFab").onclick = flipCamera;
 $("stopAll").onclick = stopAll;
+
+/* ---------- live controls ---------- */
+const meterBuf = new Uint8Array(256), fmt = (t) => Math.floor(t / 60) + ":" + String(Math.floor(t % 60)).padStart(2, "0");
+function drawMeter() { if (!meterAn) return; meterAn.getByteTimeDomainData(meterBuf); let m = 0; for (let i = 0; i < 256; i++) m = Math.max(m, Math.abs(meterBuf[i] - 128)); $("meterI").style.width = Math.min(100, (m / 128) * 150) + "%"; }
+function applyGains() { if (sendGain) sendGain.gain.value = $("muteBtn").dataset.m === "1" ? 0 : $("sendVol").value / 100; }
+const ytCmd = (func, args) => yt.contentWindow && yt.contentWindow.postMessage(JSON.stringify({ event: "command", func, args: args || [] }), "*");
+const mediaEl = () => (!fileVid.hidden ? fileVid : !player.hidden ? player : null);
+function applyCtl(a, v) { // runs on the admin AND on viewers (link videos)
+  if (!yt.hidden) { if (a === "play") ytCmd("playVideo"); else if (a === "pause") ytCmd("pauseVideo"); return; }
+  const el = mediaEl(); if (!el) return;
+  if (a === "play") el.play().catch(() => {}); else if (a === "pause") el.pause();
+  else if (a === "seek") el.currentTime = v; else if (a === "loop") el.loop = !!v;
+}
+function ctl(a, v) { applyCtl(a, v); conns.forEach((c) => c.open && c.send({ t: "ctl", a, v })); }
+const skipBy = (d) => { const el = mediaEl(); if (el && isFinite(el.duration)) ctl("seek", Math.min(el.duration, Math.max(0, el.currentTime + d))); };
+$("sendVol").oninput = applyGains;
+$("muteBtn").onclick = () => { const b = $("muteBtn"); b.dataset.m = b.dataset.m === "1" ? "0" : "1"; b.textContent = b.dataset.m === "1" ? "🔇 Unmute audio" : "🎤 Mute audio"; applyGains(); };
+$("monVol").oninput = () => { const v = $("monVol").value / 100; if (monGain) monGain.gain.value = v; player.volume = v; ytCmd("setVolume", [v * 100]); };
+$("vidBtn").onclick = () => { const t = liveStream && liveStream.getVideoTracks()[0]; if (t) { t.enabled = !t.enabled; $("vidBtn").textContent = t.enabled ? "🙈 Hide video" : "👁 Show video"; } };
+$("back10").onclick = () => skipBy(-10); $("fwd10").onclick = () => skipBy(10);
+$("playPause").onclick = () => { const el = mediaEl(), was = el ? el.paused : ytPaused; if (!el) ytPaused = !was; ctl(was ? "play" : "pause"); };
+$("seek").oninput = () => (dragging = true);
+$("seek").onchange = () => { dragging = false; const el = mediaEl(); if (el && isFinite(el.duration)) ctl("seek", ($("seek").value / 1000) * el.duration); };
+$("loopCk").onchange = (e) => ctl("loop", e.target.checked);
+fileVid.onended = () => { if (isAdmin && autoNext && !fileVid.loop) playNext(); };
+setInterval(() => { // progress bar
+  if (!isAdmin || $("vidCtl").hidden) return;
+  const el = mediaEl(); if (!el || !isFinite(el.duration)) return;
+  if (!dragging) $("seek").value = (el.currentTime / el.duration) * 1000;
+  $("timeLbl").textContent = fmt(el.currentTime) + " / " + fmt(el.duration);
+}, 500);
+/* viewer mute button */
+$("volBtn").onclick = () => { vmuted = !vmuted; player.muted = vmuted; ytCmd(vmuted ? "mute" : "unMute"); $("volBtn").textContent = vmuted ? "🔇" : "🔊"; };
 $("closeDrawer").onclick = () => ($("drawer").hidden = true);
 
 /* ---------- admin login ---------- */
@@ -296,7 +372,7 @@ $("pinForm").onsubmit = (e) => {
   e.preventDefault();
   if ($("pin").value !== CONFIG.ADMIN_PIN) { $("pinErr").hidden = false; return; }
   $("pinModal").hidden = true; $("pin").value = ""; $("pinErr").hidden = true;
-  isAdmin = true; $("unmute").hidden = true;
+  isAdmin = true; $("unmute").hidden = true; $("volBtn").hidden = true;
   if (peer) peer.destroy();
   teardown(); $("idle").hidden = false; $("idle").firstElementChild.textContent = "Pick a slot and press Go live.";
   try { const s = JSON.parse(localStorage.getItem("p2p_slots")); if (s && s.length === 3) state.slots = s; } catch (_) {}
